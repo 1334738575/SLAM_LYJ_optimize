@@ -68,7 +68,7 @@ namespace SLAM_LYJ_Tex
 		mesh->enableFNormals();
 		mesh->calculateFNormals();
 		std::unique_ptr<COMMON_LYJ::Projector> projector;
-		if (options.update_depth_from_mesh_each_iteration)
+		if (options.update_depth_from_mesh_each_iteration && !options.remap_depth_from_mesh)
 		{
 			auto *pinhole_camera = dynamic_cast<COMMON_LYJ::PinholeCamera *>(frames[0]->cam.get());
 			if (pinhole_camera != nullptr)
@@ -386,11 +386,18 @@ namespace SLAM_LYJ_Tex
 		{
 			if (options.update_depth_from_mesh_each_iteration)
 			{
-				if (!projector)
+				if (options.remap_depth_from_mesh)
 				{
-					return false;
+					options.remap_depth_from_mesh();
 				}
-				ExtractorTex::generate3DInfo(projector.get(), frames, thread_num);
+				else
+				{
+					if (!projector)
+					{
+						return false;
+					}
+					ExtractorTex::generate3DInfo(projector.get(), frames, thread_num);
+				}
 			}
 			double current_error = 0.0;
 			size_t current_observation_count = 0;

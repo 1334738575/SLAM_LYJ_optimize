@@ -4,6 +4,7 @@
 #include "extractor/extractorTex.h"
 #include "common/BaseTriMesh.h"
 #include <array>
+#include <functional>
 #include <set>
 #include <memory>
 
@@ -210,6 +211,12 @@ namespace SLAM_LYJ_Tex
 			bool reject_by_face_center_distance = true;
 			double max_face_center_distance = 100.0;
 			std::set<int> fixed_views;
+			// CPU depth re-projection callback: called at the start of every
+			// outer iteration when update_depth_from_mesh_each_iteration is
+			// true and no Projector (GPU) depth generation is used. It should
+			// refresh frame.keypointDepths / fIds from the mesh at the current
+			// poses (works for pinhole and fisheye cameras).
+			std::function<void()> remap_depth_from_mesh;
 		};
 
 		struct TextureMeshJointResult
