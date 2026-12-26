@@ -1075,7 +1075,11 @@ namespace OPTIMIZE_KEY_LYJ
 
             const Eigen::Vector3d pointWorld = RwcI * sourcePointCamera + twcI;
             const Eigen::Vector3d pointCameraJ = RwcJ.transpose() * (pointWorld - twcJ);
-            if (!pointWorld.allFinite() || !pointCameraJ.allFinite() || pointCameraJ.z() <= 1e-9)
+            const bool fisheye_projection =
+                match_.srcFrame->cam->getType() == COMMON_LYJ::FISHEYE ||
+                match_.dstFrame->cam->getType() == COMMON_LYJ::FISHEYE;
+            if (!pointWorld.allFinite() || !pointCameraJ.allFinite() ||
+                (!fisheye_projection && pointCameraJ.z() <= 1e-9))
             {
                 return false;
             }
@@ -1098,30 +1102,110 @@ namespace OPTIMIZE_KEY_LYJ
             Eigen::Matrix<double, 2, 6, Eigen::RowMajor> directJacPoseJ;
             Eigen::Matrix<double, 2, 3, Eigen::RowMajor> jacReprojIWorldPoint;
             Eigen::Matrix<double, 2, 3, Eigen::RowMajor> jacReprojJWorldPoint;
-            OptFactorReprojectFunc::calErrAndJac(
-                poseIData,
-                pointWorld.data(),
-                reprojI.data(),
-                directJacPoseI.data(),
-                jacReprojIWorldPoint.data(),
-                uvI.x(),
-                uvI.y(),
-                fxI,
-                fyI,
-                cxI,
-                cyI);
-            OptFactorReprojectFunc::calErrAndJac(
-                poseJData,
-                pointWorld.data(),
-                reprojJ.data(),
-                directJacPoseJ.data(),
-                jacReprojJWorldPoint.data(),
-                uvJ.x(),
-                uvJ.y(),
-                fxJ,
-                fyJ,
-                cxJ,
-                cyJ);
+            if (!fisheye_projection)
+            {
+                OptFactorReprojectFunc::calErrAndJac(
+                    poseIData,
+                    pointWorld.data(),
+                    reprojI.data(),
+                    directJacPoseI.data(),
+                    jacReprojIWorldPoint.data(),
+                    uvI.x(),
+                    uvI.y(),
+                    fxI,
+                    fyI,
+                    cxI,
+                    cyI);
+                OptFactorReprojectFunc::calErrAndJac(
+                    poseJData,
+                    pointWorld.data(),
+                    reprojJ.data(),
+                    directJacPoseJ.data(),
+                    jacReprojJWorldPoint.data(),
+                    uvJ.x(),
+                    uvJ.y(),
+                    fxJ,
+                    fyJ,
+                    cxJ,
+                    cyJ);
+            }
+            else
+            {
+                // Fisheye cameras need the camera model for the projection and
+                // its derivative; pinhole keeps the analytic helper above.
+                // Numeric derivatives follow the same 6-dof increment the pose
+                // variable applies (OptVarPose3DFunc::update) so the normal
+                // equations stay consistent with the solver.
+                const auto projectPoint = [](const COMMON_LYJ::CameraModule &camera,
+                                             const double *poseData,
+                                             const Eigen::Vector3d &pw,
+                                             Eigen::Vector2d &uv) -> bool
+                {
+                    Eigen::Matrix3d Rw;
+                    Rw << poseData[0], poseData[1], poseData[2],
+                          poseData[3], poseData[4], poseData[5],
+                          poseData[6], poseData[7], poseData[8];
+                    const Eigen::Vector3d tw(poseData[9], poseData[10], poseData[11]);
+                    const Eigen::Vector3d pc = Rw.transpose() * (pw - tw);
+                    if (!pc.allFinite())
+                        return false;
+                    uv.setZero();
+                    camera.world2Image(pc, uv);
+                    return std::isfinite(uv.x()) && std::isfinite(uv.y());
+                };
+                Eigen::Vector2d projected;
+                if (!projectPoint(*match_.srcFrame->cam, poseIData, pointWorld, projected))
+                    return false;
+                reprojI = projected - uvI;
+                if (!projectPoint(*match_.dstFrame->cam, poseJData, pointWorld, projected))
+                    return false;
+                reprojJ = projected - uvJ;
+
+                const double pointStep = 1e-5;
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    Eigen::Vector3d plus = pointWorld;
+                    Eigen::Vector3d minus = pointWorld;
+                    plus[axis] += pointStep;
+                    minus[axis] -= pointStep;
+                    Eigen::Vector2d uvPlus, uvMinus;
+                    if (!projectPoint(*match_.srcFrame->cam, poseIData, plus, uvPlus) ||
+                        !projectPoint(*match_.srcFrame->cam, poseIData, minus, uvMinus))
+                        return false;
+                    jacReprojIWorldPoint.col(axis) = (uvPlus - uvMinus) / (2.0 * pointStep);
+                    if (!projectPoint(*match_.dstFrame->cam, poseJData, plus, uvPlus) ||
+                        !projectPoint(*match_.dstFrame->cam, poseJData, minus, uvMinus))
+                        return false;
+                    jacReprojJWorldPoint.col(axis) = (uvPlus - uvMinus) / (2.0 * pointStep);
+                }
+                const double poseStep[6] = { 1e-6, 1e-6, 1e-6, 1e-5, 1e-5, 1e-5 };
+                const auto poseJacobian = [&](const COMMON_LYJ::CameraModule &camera,
+                                              const double *poseData,
+                                              Eigen::Matrix<double, 2, 6, Eigen::RowMajor> &jac) -> bool
+                {
+                    for (int k = 0; k < 6; ++k)
+                    {
+                        double plusData[12];
+                        double minusData[12];
+                        std::memcpy(plusData, poseData, sizeof(plusData));
+                        std::memcpy(minusData, poseData, sizeof(minusData));
+                        double delta[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+                        delta[k] = poseStep[k];
+                        OptVarPose3DFunc::update(plusData, delta);
+                        delta[k] = -poseStep[k];
+                        OptVarPose3DFunc::update(minusData, delta);
+                        Eigen::Vector2d uvPlus, uvMinus;
+                        if (!projectPoint(camera, plusData, pointWorld, uvPlus) ||
+                            !projectPoint(camera, minusData, pointWorld, uvMinus))
+                            return false;
+                        jac.col(k) = (uvPlus - uvMinus) / (2.0 * poseStep[k]);
+                    }
+                    return true;
+                };
+                if (!poseJacobian(*match_.srcFrame->cam, poseIData, directJacPoseI) ||
+                    !poseJacobian(*match_.dstFrame->cam, poseJData, directJacPoseJ))
+                    return false;
+            }
 
             Eigen::Matrix<double, 1, 1> planeResidual;
             Eigen::Matrix<double, 1, 3, Eigen::RowMajor> jacPlaneWorldPoint;
