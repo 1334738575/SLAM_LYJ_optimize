@@ -68,11 +68,14 @@ namespace SLAM_LYJ_Tex
 		mesh->enableFNormals();
 		mesh->calculateFNormals();
 		std::unique_ptr<COMMON_LYJ::Projector> projector;
-		if (options.update_depth_from_mesh_each_iteration && !options.remap_depth_from_mesh)
+		if (options.update_depth_from_mesh_each_iteration)
 		{
-			auto *pinhole_camera = dynamic_cast<COMMON_LYJ::PinholeCamera *>(frames[0]->cam.get());
-			if (pinhole_camera != nullptr)
-				projector = std::make_unique<COMMON_LYJ::Projector>(mesh, pinhole_camera, thread_num);
+			// The CUDA / Vulkan projector supports both pinhole and fisheye cameras.
+			COMMON_LYJ::CameraModule *camera = frames[0]->cam.get();
+			if (camera != nullptr)
+				projector = std::make_unique<COMMON_LYJ::Projector>(mesh, camera, thread_num);
+			if (projector && !projector->valid())
+				projector.reset();
 		}
 		double last_error = DBL_MAX;
 		size_t last_observation_count = 0;
@@ -386,17 +389,18 @@ namespace SLAM_LYJ_Tex
 		{
 			if (options.update_depth_from_mesh_each_iteration)
 			{
-				if (options.remap_depth_from_mesh)
+				if (projector)
+				{
+					// GPU (CUDA/Vulkan) depth projection, pinhole and fisheye.
+					ExtractorTex::generate3DInfo(projector.get(), frames, thread_num);
+				}
+				else if (options.remap_depth_from_mesh)
 				{
 					options.remap_depth_from_mesh();
 				}
 				else
 				{
-					if (!projector)
-					{
-						return false;
-					}
-					ExtractorTex::generate3DInfo(projector.get(), frames, thread_num);
+					return false;
 				}
 			}
 			double current_error = 0.0;
