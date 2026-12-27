@@ -87,16 +87,39 @@ namespace SLAM_LYJ_Tex
 		{
 			std::vector<std::unique_ptr<OPTIMIZE_KEY_LYJ::OptVarSymPoseEuler6>> pose_variables;
 			std::vector<OPTIMIZE_KEY_LYJ::OptVarAbr *> variables;
+			std::vector<int> view_to_var(frames.size(), -1);
 			pose_variables.reserve(frames.size());
 			variables.reserve(frames.size());
-			for (FrameDataTex *frame : frames)
+			// Fixed multi-camera rig: all sub-cameras of one capture share the
+			// pose variable of the main camera (Twc).  The depth factor composes
+			// each view's own Twc = Twc_main * T_main_sub from the calibrated rig
+			// extrinsic, so the inter-camera pose stays fixed during the solve.
+			std::map<std::pair<const MultiCameraRig *, unsigned int>, int> rig_view_vars;
+			for (int view_id = 0; view_id < static_cast<int>(frames.size()); ++view_id)
 			{
+				FrameDataTex *frame = frames[static_cast<size_t>(view_id)];
+				const auto *multi = dynamic_cast<const MultiFrameDataTex *>(frame);
+				const bool shared_rig_pose = multi != nullptr && multi->cameraRig != nullptr &&
+					multi->fixedRig;
+				if (shared_rig_pose)
+				{
+					const auto key = std::make_pair(multi->cameraRig, multi->frameId);
+					const auto existing = rig_view_vars.find(key);
+					if (existing != rig_view_vars.end())
+					{
+						view_to_var[static_cast<size_t>(view_id)] = existing->second;
+						if (options.fixed_views.count(view_id) > 0 ||
+							joint_options.surface_line.fixed_views.count(view_id) > 0)
+							variables[static_cast<size_t>(existing->second)]->fixed_ = true;
+						continue;
+					}
+				}
 				auto pose = std::make_unique<OPTIMIZE_KEY_LYJ::OptVarSymPoseEuler6>();
 				pose->isKey_ = true;
 				if (frame != nullptr)
 				{
-					setPoseVarData(*pose, frame->getTcw());
-					const int view_id = static_cast<int>(pose_variables.size());
+					// A shared rig variable always describes the main camera.
+					setPoseVarData(*pose, shared_rig_pose ? multi->Tcw : frame->getTcw());
 					pose->fixed_ = options.fixed_views.count(view_id) > 0 ||
 						joint_options.surface_line.fixed_views.count(view_id) > 0;
 				}
@@ -104,6 +127,10 @@ namespace SLAM_LYJ_Tex
 				{
 					pose->fixed_ = true;
 				}
+				const int var_id = static_cast<int>(variables.size());
+				view_to_var[static_cast<size_t>(view_id)] = var_id;
+				if (shared_rig_pose)
+					rig_view_vars.emplace(std::make_pair(multi->cameraRig, multi->frameId), var_id);
 				variables.push_back(pose.get());
 				pose_variables.push_back(std::move(pose));
 			}
@@ -262,9 +289,34 @@ namespace SLAM_LYJ_Tex
 				{
 					continue;
 				}
+				// Fixed rig sub-cameras share the main-camera pose variable: tell the
+				// factor its effective Twc = Twc_main * T_main_sub.
+				auto setRigExtrinsic = [](const FrameDataTex *frame, bool &hasExtrinsic,
+					Eigen::Matrix3d &rigR, Eigen::Vector3d &rigT)
+				{
+					const auto *multi = dynamic_cast<const MultiFrameDataTex *>(frame);
+					if (multi == nullptr || multi->cameraRig == nullptr || !multi->fixedRig ||
+						multi->subTexId == multi->cameraRig->mainCameraId)
+						return;
+					const auto iter = multi->cameraRig->subCameraToMain.find(multi->subTexId);
+					if (iter == multi->cameraRig->subCameraToMain.end())
+						return;
+					hasExtrinsic = true;
+					rigR = iter->second.getR();
+					rigT = iter->second.gett();
+				};
+				setRigExtrinsic(pending.depth_match.srcFrame, pending.depth_match.srcHasRigExtrinsic,
+					pending.depth_match.srcRigR, pending.depth_match.srcRigT);
+				setRigExtrinsic(pending.depth_match.dstFrame, pending.depth_match.dstHasRigExtrinsic,
+					pending.depth_match.dstRigR, pending.depth_match.dstRigT);
+				// Fixed rig: a cross-camera pair of the same capture maps both
+				// views to the same pose variable; the depth factor assumes two
+				// independent variables, so skip such pairs.
+				if (view_to_var[pending.src_img_id] == view_to_var[pending.dst_img_id])
+					continue;
 				auto factor = std::make_unique<OPTIMIZE_KEY_LYJ::OptFactorSymTextureMeshDepthMatch>(
-					static_cast<size_t>(pending.src_img_id),
-					static_cast<size_t>(pending.dst_img_id),
+					static_cast<size_t>(view_to_var[pending.src_img_id]),
+					static_cast<size_t>(view_to_var[pending.dst_img_id]),
 					std::move(pending.depth_match),
 					options.reprojection_weight,
 					options.plane_weight,
@@ -309,8 +361,8 @@ namespace SLAM_LYJ_Tex
 					measurements.push_back(measurement);
 				}
 				auto factor = std::make_unique<OPTIMIZE_KEY_LYJ::OptFactorSymSurfacePointLine>(
-					static_cast<size_t>(entry.first.first),
-					static_cast<size_t>(entry.first.second),
+					static_cast<size_t>(view_to_var[static_cast<size_t>(entry.first.first)]),
+					static_cast<size_t>(view_to_var[static_cast<size_t>(entry.first.second)]),
 					std::move(measurements),
 					joint_options.surface_line.weight,
 					joint_options.surface_line.robust_scale);
@@ -373,14 +425,26 @@ namespace SLAM_LYJ_Tex
 				// return false;
 			}
 
-			for (int i = 0; i < static_cast<int>(pose_variables.size()); ++i)
+			for (int i = 0; i < static_cast<int>(frames.size()); ++i)
 			{
 				if (frames[static_cast<size_t>(i)] == nullptr)
-				{
 					continue;
+				const int var_id = view_to_var[static_cast<size_t>(i)];
+				if (var_id < 0)
+					continue;
+				const Eigen::Matrix<double, 3, 4> Twc = pose_variables[static_cast<size_t>(var_id)]->getEigen();
+				const COMMON_LYJ::Pose3D pose = poseTcwFromOptimizerTwc(Twc);
+				auto *multi = dynamic_cast<MultiFrameDataTex *>(frames[static_cast<size_t>(i)]);
+				if (multi != nullptr && multi->cameraRig != nullptr && multi->fixedRig)
+				{
+					// The shared rig variable stores the main-camera pose (Tcw);
+					// sub-camera poses are derived through the rig by getTcw().
+					multi->Tcw = pose;
 				}
-				const Eigen::Matrix<double, 3, 4> Twc = pose_variables[static_cast<size_t>(i)]->getEigen();
-				frames[static_cast<size_t>(i)]->setTcw(poseTcwFromOptimizerTwc(Twc));
+				else
+				{
+					frames[static_cast<size_t>(i)]->setTcw(pose);
+				}
 				frames[static_cast<size_t>(i)]->syncToPose();
 			}
 			return true;

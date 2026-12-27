@@ -892,6 +892,16 @@ namespace OPTIMIZE_KEY_LYJ
             const SLAM_LYJ_Tex::FrameDataTex *srcFrame = nullptr;
             const SLAM_LYJ_Tex::FrameDataTex *dstFrame = nullptr;
             std::vector<cv::DMatch> orbMatches;
+            // Fixed multi-camera rig: the pose variable is the rig main-camera
+            // Twc shared by all views of a frame.  For a sub-camera view the
+            // effective camera Twc is Twc_main * T_main_sub, where (rigR, rigT)
+            // is T_main_sub (sub-camera coordinates -> main-camera coordinates).
+            bool srcHasRigExtrinsic = false;
+            bool dstHasRigExtrinsic = false;
+            Eigen::Matrix3d srcRigR = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d srcRigT = Eigen::Vector3d::Zero();
+            Eigen::Matrix3d dstRigR = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d dstRigT = Eigen::Vector3d::Zero();
         };
 
         OptFactorSymTextureMeshDepthMatch(size_t poseIIdx,
@@ -933,12 +943,18 @@ namespace OPTIMIZE_KEY_LYJ
             double error = 0.0;
             int validCount = 0;
 
+            // Fixed rig: the shared pose variable stores the main-camera Twc;
+            // compose each view's own camera pose from its rig extrinsic.
+            const Eigen::Matrix<double, 3, 4> poseIData = effectivePose(poseI->getData(),
+                match_.srcHasRigExtrinsic, match_.srcRigR, match_.srcRigT);
+            const Eigen::Matrix<double, 3, 4> poseJData = effectivePose(poseJ->getData(),
+                match_.dstHasRigExtrinsic, match_.dstRigR, match_.dstRigT);
             for (const cv::DMatch &dmatch : match_.orbMatches)
             {
                 Eigen::Matrix<double, 2, 1> residual;
                 Eigen::Matrix<double, 2, 6, Eigen::RowMajor> jacPoseI;
                 Eigen::Matrix<double, 2, 6, Eigen::RowMajor> jacPoseJ;
-                if (!linearize(dmatch, poseI->getData(), poseJ->getData(), residual, jacPoseI, jacPoseJ))
+                if (!linearize(dmatch, poseIData.data(), poseJData.data(), residual, jacPoseI, jacPoseJ))
                     continue;
 
                 jtjII += jacPoseI.transpose() * jacPoseI;
@@ -972,6 +988,25 @@ namespace OPTIMIZE_KEY_LYJ
         static Eigen::Matrix<double, 3, 4> poseMatrix(const double *data)
         {
             return Eigen::Map<const Eigen::Matrix<double, 3, 4>>(data);
+        }
+
+        // Effective camera Twc for a view from the (possibly shared rig main
+        // camera) pose variable data.  The pose-variable increment is a left
+        // multiplication, so the numeric Jacobians computed by linearize()
+        // for this composed Twc are also valid for the shared main-camera
+        // variable.
+        static Eigen::Matrix<double, 3, 4> effectivePose(const double *variableData,
+                                                         bool hasRigExtrinsic,
+                                                         const Eigen::Matrix3d &rigR,
+                                                         const Eigen::Vector3d &rigT)
+        {
+            const Eigen::Map<const Eigen::Matrix<double, 3, 4>> mainTwc(variableData);
+            if (!hasRigExtrinsic)
+                return mainTwc;
+            Eigen::Matrix<double, 3, 4> viewTwc;
+            viewTwc.leftCols<3>() = mainTwc.leftCols<3>() * rigR;
+            viewTwc.col(3) = mainTwc.leftCols<3>() * rigT + mainTwc.col(3);
+            return viewTwc;
         }
 
         static bool pixelToCameraPoint(const Eigen::Vector2d &uv,
