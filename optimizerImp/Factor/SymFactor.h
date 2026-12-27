@@ -1141,12 +1141,14 @@ namespace OPTIMIZE_KEY_LYJ
                                              const Eigen::Vector3d &pw,
                                              Eigen::Vector2d &uv) -> bool
                 {
-                    Eigen::Matrix3d Rw;
-                    Rw << poseData[0], poseData[1], poseData[2],
-                          poseData[3], poseData[4], poseData[5],
-                          poseData[6], poseData[7], poseData[8];
-                    const Eigen::Vector3d tw(poseData[9], poseData[10], poseData[11]);
-                    const Eigen::Vector3d pc = Rw.transpose() * (pw - tw);
+                    // poseData is the column-major Twc (same layout that
+                    // poseMatrix() maps).  Eigen's comma initializer fills a
+                    // matrix row by row, so feeding the column-major array to
+                    // << gives Rcw, not Rwc, and transposing it then gave
+                    // Rwc * (pw - twc) instead of the correct
+                    // pc = Rwc^T * (pw - twc).  Map the 3x4 directly instead.
+                    const Eigen::Map<const Eigen::Matrix<double, 3, 4>> Twc(poseData);
+                    const Eigen::Vector3d pc = Twc.block<3, 3>(0, 0).transpose() * (pw - Twc.col(3));
                     if (!pc.allFinite())
                         return false;
                     uv.setZero();
