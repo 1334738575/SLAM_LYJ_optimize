@@ -83,7 +83,7 @@ namespace SLAM_LYJ_Tex
 
 		int last_line_constraint_count = 0;
 		auto run_one_iteration = [&](int iter, double &error_out, size_t &observation_count_out,
-								 int &line_constraint_count_out) -> bool
+								 int &line_constraint_count_out, size_t &factor_count_out) -> bool
 		{
 			std::vector<std::unique_ptr<OPTIMIZE_KEY_LYJ::OptVarSymPoseEuler6>> pose_variables;
 			std::vector<OPTIMIZE_KEY_LYJ::OptVarAbr *> variables;
@@ -289,6 +289,7 @@ namespace SLAM_LYJ_Tex
 				}
 				line_constraints_by_pair[{constraint.view_i, constraint.view_j}].push_back(&constraint);
 			}
+			factor_count_out = factors.size();
 			using SurfaceMeasurement =
 				OPTIMIZE_KEY_LYJ::OptFactorSymSurfacePointLine::MeasurementRef;
 			std::vector<std::unique_ptr<OPTIMIZE_KEY_LYJ::OptFactorSymSurfacePointLine>> line_factors;
@@ -406,8 +407,9 @@ namespace SLAM_LYJ_Tex
 			double current_error = 0.0;
 			size_t current_observation_count = 0;
 			int current_line_constraint_count = 0;
+			size_t current_factor_count = 0;
 			if (!run_one_iteration(iter, current_error, current_observation_count,
-							   current_line_constraint_count))
+							   current_line_constraint_count, current_factor_count))
 			{
 				break;
 			}
@@ -417,7 +419,10 @@ namespace SLAM_LYJ_Tex
 			++finished_iterations;
 			std::cout << "[texture-mesh-joint] iter=" << iter
 					  << " observations=" << current_observation_count
-					  << " final_err=" << current_error << "\n";
+					  << " factors=" << current_factor_count
+					  << " final_err=" << current_error
+					  << " mean_err=" << (current_factor_count > 0 ? current_error / static_cast<double>(current_factor_count) : 0.0)
+					  << "\n";
 		}
 
 		const bool ok = finished_iterations > 0;
