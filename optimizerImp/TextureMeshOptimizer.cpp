@@ -450,14 +450,27 @@ namespace SLAM_LYJ_Tex
 			return true;
 		};
 
+		// NOTE: a fixed face subset from iteration 0 measured no speedup (the GPU
+		// rasterization is not the bottleneck in the sparse path) and lost
+		// observations, so keep all faces and only use the sparse keypoint readback.
+		const std::vector<std::vector<uint32_t>> noFaceSubset;
 		for (int iter = 0; iter < std::max(1, options.max_iter); ++iter)
 		{
 			if (options.update_depth_from_mesh_each_iteration)
 			{
 				if (projector)
 				{
-					// GPU (CUDA/Vulkan) depth projection, pinhole and fisheye.
-					ExtractorTex::generate3DInfo(projector.get(), frames, thread_num);
+					if (iter == 0)
+					{
+						// GPU (CUDA/Vulkan) depth projection, pinhole and fisheye.
+						ExtractorTex::generate3DInfo(projector.get(), frames, thread_num);
+					}
+					else
+					{
+						// Same full projection, but only the keypoint depth/fid
+						// pixels are read back to the host.
+						ExtractorTex::generate3DInfoSparse(projector.get(), frames, thread_num, noFaceSubset);
+					}
 				}
 				else if (options.remap_depth_from_mesh)
 				{
