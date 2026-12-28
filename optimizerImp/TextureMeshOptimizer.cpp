@@ -460,17 +460,10 @@ namespace SLAM_LYJ_Tex
 			{
 				if (projector)
 				{
-					if (iter == 0)
-					{
-						// GPU (CUDA/Vulkan) depth projection, pinhole and fisheye.
-						ExtractorTex::generate3DInfo(projector.get(), frames, thread_num);
-					}
-					else
-					{
-						// Same full projection, but only the keypoint depth/fid
-						// pixels are read back to the host.
-						ExtractorTex::generate3DInfoSparse(projector.get(), frames, thread_num, noFaceSubset);
-					}
+					// GPU (CUDA/Vulkan) depth projection, pinhole and fisheye. All
+					// iterations (including the first) only read back the keypoint
+					// depth/fid pixels; the full projection/readback is never needed.
+					ExtractorTex::generate3DInfoSparse(projector.get(), frames, thread_num, noFaceSubset);
 				}
 				else if (options.remap_depth_from_mesh)
 				{
